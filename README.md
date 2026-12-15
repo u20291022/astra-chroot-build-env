@@ -79,6 +79,7 @@ wget -qO- https://raw.githubusercontent.com/u20291022/astra-chroot-build-env/mai
 ```bash
 astra-get install zed          # редактор Zed (Vulkan из chroot)
 astra-get install helium       # браузер Helium
+astra-get install ungoogled-chromium  # браузер ungoogled-chromium (сборка из исходников, часы)
 astra-get install python       # свежий CPython (python-build-standalone): команды python3.X и pip3.X
 astra-get install python@3.13  # конкретная версия; системный python3 не перекрывается
 astra-get install uv           # uv и uvx
@@ -117,12 +118,47 @@ astra-get track zed                              # подключить к об�
 | D | `dub.json` / `dub.sdl` | `dub build` | `ldc`, `dub` |
 | Python | `pyproject.toml` / `setup.py` | `pip install` в собственный переносимый Python программы | python-build-standalone 3.13 |
 | Node.js | `package.json` с `bin` | `npm install`, `npm run build`, свой `node` внутри программы | официальный Node.js LTS |
+| Chromium (ungoogled-стиль) | `downloads.ini` + `flags.gn` + `patches/` + `utils/downloads.py` | скачивает tarball исходников Chromium, применяет патчи и замены доменов, собирает через GN/ninja — см. ниже | `build-dep chromium` из Debian trixie + инструменты |
+| GN | `BUILD.gn` в корне (без `DEPS`) | `gn gen` + `ninja` | `gn`, `ninja-build` |
 
 Базовые инструменты (компилятор C/C++, make, cmake, meson, autotools, pkg-config, apt-file)
 ставит `install.sh`; всё остальное — только когда встретится проект на этом языке. Если
 программа выпущена одним бинарником без расширения (как `greenclip`), astra-get возьмёт его
 из релиза и собирать не будет. Прокси из окружения (`https_proxy` и др., например системный
 прокси Clash) передаётся и в сборку внутри chroot.
+
+### Chromium и проекты в стиле ungoogled-chromium
+
+Репозитории вроде [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium) —
+не исходники программы, а патчи поверх tarball Chromium: astra-get узнаёт такую структуру
+(`downloads.ini`, `flags.gn`, `patches/`, `utils/downloads.py`) и собирает по процедуре из
+`docs/building.md` этого репозитория в варианте сборки «на любом дистрибутиве»
+([ungoogled-chromium-portablelinux](https://codeberg.org/ungoogled-software/ungoogled-chromium-portablelinux)):
+
+1. скачивает исходники Chromium (`utils/downloads.py retrieve/unpack`, ~1 ГБ);
+2. удаляет бинарники (`prune_binaries.py`), накладывает патчи, заменяет домены Google
+   (и возвращает настоящие адреса серверов загрузки clang/rust/sysroot, которые доменная
+   замена тоже портит);
+3. качает clang и rust от Chromium, ставит sysroot, собирает Crubit;
+4. пишет `args.gn` из `flags.gn` репозитория и portable-параметров (official build без
+   отладочной информации, proprietary codecs, VA-API, PipeWire), собирает GN и
+   `ninja chrome chromedriver chrome_sandbox`;
+5. кладёт результат плоским деревом рядом с ресурсами (как в дистрибутивных пакетах):
+   команда — `bin/ИМЯ` → `chrome`, плюс ярлык и иконка из шаблона Chromium.
+
+```bash
+astra-get install ungoogled-chromium                                   # пресет по имени
+astra-get install ungoogled-software/ungoogled-chromium --name ungoogled-chromium
+```
+
+**Требования и ограничения.** Это настоящая сборка Chromium: минимум ~20 ГБ свободного места
+(рекомендуется 40+), от 8 ГБ RAM (при меньшем объёме параллелизм ninja ограничивается по
+доступной памяти, но линковка `chrome` всё равно может не влезть — закройте тяжёлые программы
+или добавьте swap) и несколько часов работы. Перед сборкой astra-get проверяет место и память
+и предупреждает заранее. Обновление (`astra-get update ungoogled-chromium`) — полная пересборка
+с нуля. Песочница браузера работает через user namespaces; если ядро их запрещает, программа
+запускается с `--no-sandbox`. Полный checkout Chromium из git-зеркала (`chromium/chromium` с
+`DEPS` в корне) не собирается: ему нужен `gclient sync`, а не эта процедура.
 
 **Недостающие пакеты для сборки.** Если сборка падает на отсутствующем заголовке
 (`fatal error: boost/foreach.hpp: No such file or directory`), библиотеке (`cannot find -lfoo`),

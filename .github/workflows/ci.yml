@@ -20,6 +20,8 @@ jobs:
           for f in ("bin/astra-get", "bin/astra-get-gui", "bin/astra-get-askpass"):
               ast.parse(open(f).read(), feature_version=(3, 7))  # Astra 1.7: python 3.7
           EOF
+      - name: unit tests (astra-get)
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
   e2e:
     # glibc хоста (2.35) старше, чем в chroot: проверяем, что программа работает с glibc из chroot

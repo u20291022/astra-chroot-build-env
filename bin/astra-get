@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-VERSION = "2.4.1"
+VERSION = "2.5.0"
 
 HOME = os.path.expanduser("~")
 OPT = os.environ.get("BUILD_ENV_OPT", os.path.join(HOME, ".local/opt/buildenv"))
@@ -48,6 +48,9 @@ PRESETS = {  # известные программы: имя -> (источни�
                r"^cpython-3\.\d+\.\d+\+\d+-x86_64-unknown-linux-gnu-install_only_stripped\.tar\.gz$"),
     "clash-verge": ("github:clash-verge-rev/clash-verge-rev", r"_amd64\.deb$"),
     "clash-verge-rev": ("github:clash-verge-rev/clash-verge-rev", r"_amd64\.deb$"),
+    # релизов под Linux нет: репозиторий — патчи поверх исходников Chromium, собирается
+    # системой "chromium", поэтому регулярка файла релиза не совпадает ни с чем
+    "ungoogled-chromium": ("github-src:ungoogled-software/ungoogled-chromium", r"(?!)"),
 }
 
 
@@ -1405,18 +1408,230 @@ case "$SYSTEM" in
     step make; make -j "$J" PREFIX="$PREFIX" prefix="$PREFIX"
     make install PREFIX="$PREFIX" prefix="$PREFIX" DESTDIR="$STAGE" || collect_bins
     ;;
+  chromium)
+    # ungoogled-chromium и репозитории той же структуры: сам репозиторий — патчи,
+    # скрипты загрузки/патчинга и flags.gn поверх tarball исходников Chromium.
+    # Порядок шагов: docs/building.md этого репозитория + скрипты
+    # ungoogled-chromium-portablelinux (сборка «на любом дистрибутиве»).
+    CSRC="$WORK/build/src"
+    DL="$WORK/build/download_cache"
+    mkdir -p "$CSRC" "$DL"
+    if [ ! -f "$WORK/.chromium-unpacked" ]; then
+      step "Chromium: исходники Chromium (downloads.py retrieve/unpack)"
+      python3 "$SRC/utils/downloads.py" retrieve -i "$SRC/downloads.ini" -c "$DL"
+      python3 "$SRC/utils/downloads.py" unpack -i "$SRC/downloads.ini" -c "$DL" "$CSRC"
+      touch "$WORK/.chromium-unpacked"
+    fi
+    if [ ! -f "$WORK/.chromium-patched" ]; then
+      step "Chromium: prune_binaries, patches, domain substitution"
+      PRUNE="$SRC/pruning.list"; [ -f "$PRUNE" ] || PRUNE="$SRC/prune_binaries.txt"
+      python3 "$SRC/utils/prune_binaries.py" "$CSRC" "$PRUNE"
+      python3 "$SRC/utils/patches.py" apply "$CSRC" "$SRC/patches"
+      python3 "$SRC/utils/domain_substitution.py" apply -r "$SRC/domain_regex.list" \
+        -f "$SRC/domain_substitution.list" "$CSRC"
+      touch "$WORK/.chromium-patched"
+    fi
+    # domain_substitution подменяет и адреса серверов загрузки clang/rust/sysroot —
+    # без этого update.py и install-sysroot.py не смогут ничего скачать
+    for f in build/linux/sysroot_scripts/sysroots.json tools/clang/scripts/update.py \
+             tools/clang/scripts/build.py tools/rust/build_rust.py tools/rust/build_bindgen.py; do
+      [ -f "$CSRC/$f" ] && sed -i \
+        -e 's/commondatastorage\.9oo91eapis\.qjz9zk/commondatastorage.googleapis.com/g' \
+        -e 's/chromium\.9oo91esource\.qjz9zk/chromium.googlesource.com/g' \
+        -e 's/chrome-infra-packages\.8pp2p8t\.qjz9zk/chrome-infra-packages.appspot.com/g' \
+        "$CSRC/$f" || true
+    done
+    case "$(uname -m)" in
+      aarch64|arm64) GN_ARCH=arm64; DL_ARCH=arm64 ;;
+      *)             GN_ARCH=x64;   DL_ARCH=amd64 ;;
+    esac
+    # rustup живёт в дереве исходников: его rustc/cargo использует сборка, им же собирается Crubit
+    export RUSTUP_HOME="$CSRC/rustup" CARGO_HOME="$CSRC/rustup"
+    export PATH="$CARGO_HOME/bin:$PATH"
+    # проверяем именно rustup: cargo из apt (его может поставить build-dep chromium) не годится —
+    # rust_sysroot_absolute ниже указывает в тулчейн rustup
+    if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+      step "rustup (stable)"
+      curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path
+      rustup default stable
+      rustup component add rust-src rustc-dev llvm-tools rustfmt
+    fi
+    # flags.gn репозитория + параметры portablelinux-сборки (flags.linux.gn оттуда)
+    mkdir -p "$CSRC/out/Default"
+    {
+      cat "$SRC/flags.gn"
+      cat <<'GN_EOF'
+is_official_build=true
+symbol_level=0
+blink_symbol_level=0
+is_debug=false
+blink_enable_generated_code_formatting=false
+ffmpeg_branding="Chrome"
+proprietary_codecs=true
+fatal_linker_warnings=false
+rtc_use_pipewire=true
+is_clang=true
+use_sysroot=true
+use_vaapi=true
+use_system_libffi=false
+use_kerberos=false
+v8_use_metagen=false
+GN_EOF
+      echo "target_cpu = \"$GN_ARCH\""
+      echo "v8_target_cpu = \"$GN_ARCH\""
+      echo "rust_crubit_root = \"//third_party/rust-toolchain/crubit/\""
+      echo "rust_sysroot_absolute = \"$RUSTUP_HOME/toolchains/stable-$(rustc --print host-tuple)/\""
+      echo "rustc_version = \"$(rustc --version | awk '{print $2}')\""
+      echo "added_rust_stdlib_libs = [\"addr2line\", \"adler2\", \"gimli\", \"miniz_oxide\"]"
+    } > "$CSRC/out/Default/args.gn"
+    if [ -f "$CSRC/tools/clang/scripts/update.py" ] && [ ! -x "$CSRC/third_party/llvm-build/Release+Asserts/bin/clang" ]; then
+      step "clang от Chromium (update.py)"
+      python3 "$CSRC/tools/clang/scripts/update.py"
+    fi
+    if [ -f "$CSRC/tools/rust/update_rust.py" ] && [ ! -x "$CSRC/third_party/rust-toolchain/bin/rustc" ]; then
+      step "rust от Chromium (update_rust.py)"
+      python3 "$CSRC/tools/rust/update_rust.py"
+    fi
+    if grep -qF "use_sysroot=true" "$CSRC/out/Default/args.gn" && \
+       [ -f "$CSRC/build/linux/sysroot_scripts/install-sysroot.py" ]; then
+      step "sysroot Chromium"
+      python3 "$CSRC/build/linux/sysroot_scripts/install-sysroot.py" --arch="$DL_ARCH"
+    fi
+    # системные инструменты кладём туда, где сборка ищет cipd-пакеты (как portablelinux)
+    link_tool() { [ -n "$1" ] && [ -e "$1" ] || return 0; mkdir -p "$(dirname "$2")"; ln -sf "$1" "$2"; }
+    link_tool "$(command -v node || true)" "$CSRC/third_party/node/linux/node-linux-$GN_ARCH/bin/node"
+    link_tool "$(command -v gperf || true)" "$CSRC/third_party/gperf/cipd/bin/gperf"
+    link_tool "$(command -v go || true)" "$CSRC/third_party/dawn/tools/golang/linux-$DL_ARCH/bin/go"
+    link_tool "$(command -v clang-format || true)" "$CSRC/buildtools/linux64-format/clang-format"
+    link_tool "$(command -v tsc || true)" "$CSRC/third_party/typescript/linux-$DL_ARCH/src/lib/tsc"
+    rm -rf "$CSRC/third_party/devtools-frontend/src/node_modules/esbuild"
+    for d in /usr/lib/node_modules/esbuild /usr/lib/nodejs/esbuild /usr/share/nodejs/esbuild; do
+      if [ -d "$d" ]; then
+        mkdir -p "$CSRC/third_party/devtools-frontend/src/node_modules"
+        ln -s "$d" "$CSRC/third_party/devtools-frontend/src/node_modules/esbuild"
+        break
+      fi
+    done
+    # Crubit (интероперация C++/Rust в Chromium) в tarball нет — собирается cargo из rustup
+    if [ ! -x "$CSRC/third_party/rust-toolchain/crubit/bin/cc_bindings_from_rs" ]; then
+      step "Crubit"
+      CRUBIT_REV=$(sed -n "s/.*CRUBIT_REVISION[[:space:]]*=[[:space:]]*['\"]\([0-9a-f]\{40\}\)['\"].*/\1/p" "$CSRC/tools/rust/update_rust.py" 2>/dev/null | head -n1)
+      rm -rf "$CSRC/crubit"
+      git clone -q https://chromium.googlesource.com/external/github.com/google/crubit.git "$CSRC/crubit"
+      [ -n "$CRUBIT_REV" ] && git -C "$CSRC/crubit" checkout -q "$CRUBIT_REV"
+      rm -f "$CSRC/crubit/rust-toolchain.toml"
+      mkdir -p "$CSRC/third_party/rust-toolchain/crubit/lib/third_party" "$CSRC/third_party/rust-toolchain/crubit/bin"
+      ln -sfn "$CSRC/crubit" "$CSRC/third_party/rust-toolchain/crubit/lib/third_party/crubit"
+      (
+        cd "$CSRC/crubit"
+        CLANG_BIN="$CSRC/third_party/llvm-build/Release+Asserts/bin"
+        if [ -x "$CLANG_BIN/clang" ]; then
+          export CC="$CLANG_BIN/clang" CXX="$CLANG_BIN/clang++" AR="$CLANG_BIN/llvm-ar" NM="$CLANG_BIN/llvm-nm"
+          RES_DIR=$("$CLANG_BIN/clang" --print-resource-dir)
+          export CFLAGS+=" -resource-dir=$RES_DIR -B$CLANG_BIN"
+          export CXXFLAGS+=" -resource-dir=$RES_DIR -B$CLANG_BIN"
+          export CPPFLAGS+=" -resource-dir=$RES_DIR -B$CLANG_BIN"
+        fi
+        export RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR=target
+        RUST_LIB="$CARGO_HOME/toolchains/stable-$(rustc --print host-tuple)/lib/rustlib/$(rustc --print host-tuple)/lib"
+        export RUSTFLAGS+=" -Clink-args=-Wl,-z,origin -Clink-args=-Wl,-rpath,$RUST_LIB"
+        cargo build --locked --release -p cc_bindings_from_rs --bin cc_bindings_from_rs \
+          || cargo build --release -p cc_bindings_from_rs --bin cc_bindings_from_rs
+        install -Dm755 -t "$CSRC/third_party/rust-toolchain/crubit/bin/" target/release/cc_bindings_from_rs
+      )
+    fi
+    step "GN: bootstrap и gen"
+    cd "$CSRC"
+    if [ ! -x out/Default/gn ]; then
+      ./tools/gn/bootstrap/bootstrap.py --skip-generate-buildfiles -o out/Default/gn
+    fi
+    ./out/Default/gn gen out/Default --fail-on-unused-args
+    # параллелизм ограничиваем памятью: одно задание компиляции Chromium ест ~2 ГБ
+    JOBS=$J
+    MEM_KB=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+    if [ "$MEM_KB" -gt 0 ]; then
+      BY_MEM=$((MEM_KB / 2097152)); [ "$BY_MEM" -lt 1 ] && BY_MEM=1
+      [ "$BY_MEM" -lt "$JOBS" ] && JOBS=$BY_MEM
+    fi
+    export RUSTC_BOOTSTRAP=1
+    export RUSTFLAGS+=" -Clink-args=-Wl,-z,origin -Clink-args=-Wl,-rpath,\$ORIGIN/../lib"
+    step "ninja chrome chromedriver chrome_sandbox (-j$JOBS, несколько часов)"
+    ninja -C out/Default -j "$JOBS" chrome chromedriver chrome_sandbox
+    # дерево программы: chrome ищет ресурсы рядом с исполняемым файлом — плоская раскладка,
+    # как в дистрибутивных пакетах; команда программы — ссылка bin/ИМЯ -> ../chrome
+    step "Chromium: дерево программы"
+    mkdir -p "$OUT/bin" "$OUT/share/applications" "$OUT/share/pixmaps"
+    cd "$CSRC/out/Default"
+    for f in *; do
+      [ -e "$f" ] || continue
+      case "$f" in
+        obj|gen|pyproto|protoc_out|gn|args.gn|build.ninja*|toolchain.ninja|*.ninja|.ninja_*|zipped) continue ;;
+      esac
+      cp -a "$f" "$OUT/"
+    done
+    [ -x "$OUT/chrome" ] || { echo "после сборки нет out/Default/chrome"; exit 1; }
+    ln -sfn ../chrome "$OUT/bin/$NAME"
+    [ -f "$OUT/chromedriver" ] && ln -sfn ../chromedriver "$OUT/bin/chromedriver"
+    for ic in "$CSRC/chrome/app/theme/chromium/product_logo_256.png" \
+              "$CSRC/chrome/app/theme/chromium/product_logo_128.png" \
+              "$CSRC/chrome/app/theme/default_100_percent/chromium/product_logo_32.png"; do
+      if [ -f "$ic" ]; then cp "$ic" "$OUT/share/pixmaps/$NAME.png"; break; fi
+    done
+    if [ -f "$CSRC/chrome/installer/linux/common/desktop.template" ]; then
+      sed -e "s/@@MENUNAME@@/$NAME/g" -e "s/@@PACKAGE@@/$NAME/g" \
+          -e "s/@@desktop_exec@@/$NAME/g" -e "s/@@desktop_icon@@/$NAME/g" \
+          -e "s/@@startup_wm_class@@/$NAME/g" -e "s|@@uri_scheme@@|x-scheme-handler/$NAME;|g" \
+          -e "s/@@extra_desktop_entries@@//g" \
+          "$CSRC/chrome/installer/linux/common/desktop.template" > "$OUT/share/applications/$NAME.desktop"
+    else
+      printf '[Desktop Entry]\nVersion=1.0\nType=Application\nName=%s\nExec=%s\nIcon=%s\nTerminal=false\nCategories=Network;WebBrowser;\nMimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;\n' \
+        "$NAME" "$NAME" "$NAME" > "$OUT/share/applications/$NAME.desktop"
+    fi
+    ;;
+  gn)
+    # общий GN-проект: BUILD.gn в корне; gn собирается из tools/gn/bootstrap, если он в проекте
+    need ninja; step gn
+    mkdir -p _abe
+    : > _abe/args.gn
+    for a in args.gn flags.gn; do [ -f "$a" ] && cat "$a" >> _abe/args.gn; done
+    GN_BIN=$(command -v gn || true)
+    if [ -z "$GN_BIN" ] && [ -x tools/gn/bootstrap/bootstrap.py ]; then
+      ./tools/gn/bootstrap/bootstrap.py --skip-generate-buildfiles -o _abe/gn
+      GN_BIN="$SRC/_abe/gn"
+    fi
+    [ -n "$GN_BIN" ] || { echo "gn: command not found"; exit 127; }
+    "$GN_BIN" gen _abe
+    ninja -C _abe -j "$J"
+    if ! DESTDIR="$STAGE" ninja -C _abe install; then
+      # цели install нет: берём готовые программы из корня каталога сборки
+      rm -rf "$STAGE"
+      mkdir -p "$OUT/bin"
+      for f in _abe/*; do
+        [ -f "$f" ] && [ -x "$f" ] || continue
+        if [ "$(head -c4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ]; then cp "$f" "$OUT/bin/"; fi
+      done
+      [ -n "$(ls -A "$OUT/bin")" ] || { echo "после сборки не нашлось программ"; exit 1; }
+    fi
+    ;;
 esac
 echo "@@built"
 '''
 
 
 BUILD_SYSTEMS_TEXT = ("Rust (cargo), Go, Zig, Haskell (stack, cabal), C/C++ (meson, cmake, autotools, qmake, make), "
-                      "Nim (nimble), D (dub), Python (pyproject/setup.py), Node.js (package.json)")
+                      "Nim (nimble), D (dub), Python (pyproject/setup.py), Node.js (package.json), "
+                      "Chromium по типу ungoogled-chromium (GN; исходники Chromium скачиваются отдельно, "
+                      "сборка занимает часы), GN (BUILD.gn)")
 
 
 def detect_build_system(src):
     has = lambda f: os.path.exists(os.path.join(src, f))
     globs = lambda ext: any(f.endswith(ext) for f in os.listdir(src))
+    # ungoogled-chromium и подобные: репозиторий — не исходники программы, а патчи и загрузчик
+    # tarball Chromium (utils/downloads.py + downloads.ini), параметры сборки — в flags.gn
+    if has("downloads.ini") and has("flags.gn") and has("patches") and \
+            os.path.isdir(os.path.join(src, "patches")) and has("utils/downloads.py"):
+        return "chromium"
     if has("Cargo.toml"):
         return "cargo"
     if has("go.mod"):
@@ -1447,6 +1662,10 @@ def detect_build_system(src):
                 return "node"
         except (ValueError, OSError):
             pass
+    # GN-проект: BUILD.gn в корне. DEPS в корне — это gclient-монорепозиторий
+    # (полный checkout Chromium из git), его одной сборкой GN не собрать — не трогаем.
+    if has("BUILD.gn") and not has("DEPS"):
+        return "gn"
     if has("Makefile") or has("makefile") or has("GNUmakefile"):
         return "make"
     return None
@@ -1589,8 +1808,11 @@ def prepare_build(job, src, system, repo, deps=()):
     for n in (repo.split("/")[1].lower(), default_name(repo)):
         if n not in names and re.match(r"^[a-z0-9][a-z0-9+.-]+$", n):
             names.append(n)
-    if system not in ("meson", "cmake", "autotools", "make", "qmake"):
+    if system not in ("meson", "cmake", "autotools", "make", "qmake", "gn"):
         names = []  # одноимённый пакет Debian для Rust/Go/Python/Node-проектов почти всегда о другом
+    if system == "chromium":
+        # системные библиотеки для GN-сборки tarball Chromium даст build-dep пакета Debian chromium
+        names = ["chromium"] + [n for n in names if n != "chromium"]
     pre = [DEB_SRC_SH,
            'for n in %s; do if [ -n "$(apt-cache showsrc "$n" 2>/dev/null)" ]; then '
            'echo "  apt-get build-dep $n (зависимости сборки пакета Debian)"; '
@@ -1625,6 +1847,14 @@ TOOLCHAIN = {
     "python": [],
     "node": [],
     "make": [("pkg-config", "pkg-config")],
+    # Chromium: инструменты сборки настоящих исходников Chromium; rustup/clang/rust скачиваются
+    # скриптами самого Chromium в дерево исходников (как у ungoogled-chromium-portablelinux)
+    "chromium": [("python3", "python3"), ("git", "git"), ("curl", "curl"), ("wget", "wget"),
+                 ("patch", "patch"), ("xz", "xz-utils"), ("ninja", "ninja-build"),
+                 ("clang", "clang"), ("clang-format", "clang-format"),
+                 ("node", "nodejs"), ("gperf", "gperf"), ("go", "golang-go"),
+                 ("tsc", "typescript"), ("esbuild", "esbuild")],
+    "gn": [("gn", "gn"), ("ninja", "ninja-build")],
 }
 
 
@@ -1639,6 +1869,32 @@ def deps_hint(repo, text, pats=()):
     for f in miss[:3]:
         lines.append("Найти пакет с файлом %s:  activate-build-env -- apt-file search %s" % (f, shlex.quote(f)))
     return "\n".join(lines)
+
+
+def chromium_preflight():
+    """Сборка Chromium — часы работы, десятки ГБ диска и много RAM: предупреждаем заранее."""
+    try:
+        free_gb = shutil.disk_usage(CACHE).free >> 30
+    except (OSError, ValueError):
+        free_gb = 0
+    info("сборка Chromium: нужно минимум ~20 ГБ свободного места (лучше 40+) и несколько часов; "
+         "параллелизм ninja ограничивается по доступной памяти")
+    if free_gb and free_gb < 20:
+        raise Fail("мало свободного места: %d ГБ — на исходники Chromium и сборку нужно минимум ~20 ГБ "
+                   "(рекомендуется 40+); освободите место и повторите" % free_gb)
+    if free_gb and free_gb < 40:
+        warn("свободного места только %d ГБ — может не хватить на сборку Chromium (рекомендуется 40+ ГБ)" % free_gb)
+    mem_mb = 0
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                mem_mb = int(line.split()[1]) >> 10
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    if mem_mb and mem_mb < 6144:
+        warn("доступно памяти ~%d МБ: сборка Chromium может не влезть по RAM при линковке chrome — "
+             "закройте тяжёлые программы или добавьте swap" % mem_mb)
 
 
 def install_source(repo, name, tag=None, prev_meta=None, deps=()):
@@ -1661,6 +1917,8 @@ def install_source(repo, name, tag=None, prev_meta=None, deps=()):
         if not system:
             raise Fail("не понял, как собирать. Поддерживаются: " + BUILD_SYSTEMS_TEXT)
         info("система сборки: %s" % system)
+        if system == "chromium":
+            chromium_preflight()
         if deps:
             info("пакеты для сборки: %s" % " ".join(deps))
         prepare_build(job, src, system, repo, deps)
