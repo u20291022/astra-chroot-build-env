@@ -53,6 +53,22 @@ jobs:
           fi
           test -f "$HOME/.local/share/applications/hello.desktop"
 
+      - name: install nested libproxy backend
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          mkdir -p "$HOME/libproxy-test/libproxy"
+          cp tests/libproxy/*.c "$HOME/libproxy-test/"
+          cd "$HOME/libproxy-test"
+          activate-build-env gcc -shared -fPIC backend.c \
+            -Wl,-soname,libpxbackend-1.0.so -o libproxy/libpxbackend-1.0.so
+          activate-build-env gcc -shared -fPIC proxy.c -L"$PWD/libproxy" \
+            -Wl,-rpath-link,"$PWD/libproxy" -Wl,-soname,libproxy.so.1 \
+            -l:libpxbackend-1.0.so -o libproxy.so.1
+          activate-build-env gcc main.c -L"$PWD" -Wl,-rpath-link,"$PWD/libproxy" -Wl,--no-as-needed \
+            -l:libproxy.so.1 -Wl,-rpath,"$PWD" -o libproxy-test
+          activate-build-env install-binary-from-build-env --name libproxy-test ./libproxy-test
+          libproxy-test
+
       - name: astra-get install from GitHub release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
