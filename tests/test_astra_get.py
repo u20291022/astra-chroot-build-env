@@ -6,10 +6,12 @@
 import importlib.util
 import os
 import shutil
+import shlex
 import subprocess
 import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -99,6 +101,39 @@ class PresetTest(unittest.TestCase):
         pkgs = [pk for _, pk in ag.TOOLCHAIN["chromium"]]
         for pk in ("python3", "git", "curl", "ninja-build", "clang", "nodejs", "gperf", "golang-go"):
             self.assertIn(pk, pkgs)
+
+
+class DebTest(unittest.TestCase):
+    def test_extract_deb_uses_build_env(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "package.deb")
+            dest = os.path.join(work, "unpacked")
+            open(path, "wb").close()
+
+            def fake_run_env(args, cwd=None):
+                self.assertEqual(args, ["dpkg-deb", "-x", path, dest])
+                self.assertEqual(cwd, dest)
+                os.makedirs(os.path.join(dest, "usr", "bin"))
+
+            with mock.patch.object(ag, "run_env", side_effect=fake_run_env):
+                self.assertEqual(ag.extract(path, dest, "sample"), os.path.join(dest, "usr"))
+
+    def test_deb_output_uses_build_env_and_cleans_temporary_output(self):
+        with tempfile.TemporaryDirectory(prefix="astra-get deb-") as work:
+            path = os.path.join(work, "package file.deb")
+            open(path, "wb").close()
+
+            def fake_run_env(args, cwd=None):
+                self.assertEqual(args[:2], ["bash", "-c"])
+                self.assertIn("dpkg-deb -f", args[2])
+                self.assertIn(shlex.quote(path), args[2])
+                output = shlex.split(args[2].rsplit(" > ", 1)[1])[0]
+                with open(output, "wb") as f:
+                    f.write(b"libexample1\n")
+
+            with mock.patch.object(ag, "run_env", side_effect=fake_run_env):
+                self.assertEqual(ag.deb_output(path, ["-f", path, "Depends"]), b"libexample1\n")
+            self.assertEqual(os.listdir(work), ["package file.deb"])
 
 
 @unittest.skipUnless(shutil.which("bash"), "нужен bash")

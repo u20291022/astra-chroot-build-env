@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -564,8 +565,8 @@ def deb_depends(path):
     """Зависимости из control .deb: [[альтернатива, ...], ...] — для библиотек, которые
     программа грузит через dlopen (их нет в DT_NEEDED)."""
     try:
-        dep = subprocess.check_output(["dpkg-deb", "-f", path, "Depends"]).decode("utf-8", "replace")
-    except (OSError, subprocess.CalledProcessError):
+        dep = deb_output(path, ["-f", path, "Depends"]).decode("utf-8", "replace")
+    except Fail:
         return []
     out = []
     for group in dep.split(","):
@@ -721,10 +722,22 @@ def deb_root(dest):
 
 
 def deb_field(path, field):
+    return deb_output(path, ["-f", path, field]).decode("utf-8", "replace").strip()
+
+
+def deb_output(path, args):
+    """Запускает dpkg-deb в chroot: хост может не поддерживать сжатие control.tar.zst."""
+    cwd = os.path.dirname(os.path.abspath(path))
+    fd, output = tempfile.mkstemp(prefix=".astra-get-deb-", dir=cwd)
+    os.close(fd)
     try:
-        return subprocess.check_output(["dpkg-deb", "-f", path, field]).decode("utf-8", "replace").strip()
-    except (OSError, subprocess.CalledProcessError):
-        return ""
+        command = " ".join(shlex.quote(a) for a in ["dpkg-deb"] + args)
+        run_env(["bash", "-c", "%s > %s" % (command, shlex.quote(output))], cwd=cwd)
+        with open(output, "rb") as f:
+            return f.read()
+    finally:
+        if os.path.exists(output):
+            os.remove(output)
 
 
 def fix_icons(tree):
@@ -763,7 +776,7 @@ def extract(path, dest, name):
     os.makedirs(dest, exist_ok=True)
     low = path.lower()
     if low.endswith(".deb"):
-        subprocess.check_call(["dpkg-deb", "-x", path, dest])
+        run_env(["dpkg-deb", "-x", path, dest], cwd=dest)
         return deb_root(dest)
     if re.search(r"\.(tar\.gz|tgz|tar\.xz|txz|tar\.bz2|tbz2?|tar)$", low):
         with tarfile.open(path) as t:
