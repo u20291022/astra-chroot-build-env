@@ -695,6 +695,9 @@ def deb_root(dest):
         for dp, dn, fn in sorted(os.walk(optd), key=lambda t: t[0].count("/")):
             if dp.count("/") - optd.count("/") > 3:
                 break
+            if has_real_elf(os.path.join(dp, "bin")):
+                app = dp
+                break
             if any(elf_info(os.path.join(dp, f)) and os.access(os.path.join(dp, f), os.X_OK)
                    for f in fn if not os.path.islink(os.path.join(dp, f))):
                 app = dp

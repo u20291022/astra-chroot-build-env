@@ -104,6 +104,24 @@ class PresetTest(unittest.TestCase):
 
 
 class DebTest(unittest.TestCase):
+    def test_extract_deb_preserves_opt_app_libraries(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "package.deb")
+            dest = os.path.join(work, "unpacked")
+            open(path, "wb").close()
+
+            def fake_run_env(args, cwd=None):
+                app = os.path.join(dest, "opt", "happ")
+                os.makedirs(os.path.join(app, "bin"))
+                os.makedirs(os.path.join(app, "lib"))
+                shutil.copy("/bin/true", os.path.join(app, "bin", "Happ"))
+                open(os.path.join(app, "lib", "libQt6Core.so.6"), "wb").close()
+
+            with mock.patch.object(ag, "run_env", side_effect=fake_run_env):
+                root = ag.extract(path, dest, "happ")
+            self.assertEqual(root, os.path.join(dest, "opt", "happ"))
+            self.assertTrue(os.path.isfile(os.path.join(root, "lib", "libQt6Core.so.6")))
+
     def test_extract_deb_uses_build_env(self):
         with tempfile.TemporaryDirectory() as work:
             path = os.path.join(work, "package.deb")

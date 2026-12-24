@@ -283,24 +283,35 @@ scan() {
     name=${line%% *}
     case "$line" in
       *"=> not found"*)
-        # В libproxy 0.5.1+ backend находится на уровень ниже libproxy.so.
+        # В libproxy 0.5.1+ backend находится на уровень ниже libproxy.so;
+        # его RUNPATH не наследует RPATH программы, поэтому кладём оба рядом.
         if [[ "$name" == libpxbackend-*.so ]] && [ -n "$proxy_path" ] \
            && [ -f "${proxy_path%/*}/libproxy/$name" ]; then
           plugin="${proxy_path%/*}/libproxy/$name"
-          if is_system "$plugin"; then add_dir "$(dirname "$plugin")"
-          else BUNDLE[$name]=$plugin
-          fi
+          bundle_proxy_backend "$name" "$plugin"
         # Библиотека внутри программы уже доступна через её RPATH.
         elif [ -z "${TREE_NAMES[$name]:-}" ]; then
           MISSING+=("${f#"$WORK"/}: $name")
         fi ;;
       *"=> /"*)
         path=${line#*=> }; path=${path% (*}
-        if is_system "$path"; then add_dir "$(dirname "$path")"
+        if [[ "$name" == libpxbackend-*.so && "$path" == */libproxy/"$name" ]]; then
+          bundle_proxy_backend "$name" "$path"
+        elif is_system "$path"; then add_dir "$(dirname "$path")"
         elif ! is_internal "$path"; then BUNDLE[$name]=$path
         fi ;;
     esac
   done <<< "$out"
+}
+
+bundle_proxy_backend() {
+  local name=$1 plugin=$2 proxy_dir proxy
+  BUNDLE[$name]=$plugin
+  proxy_dir=${plugin%/libproxy/$name}
+  [ "$proxy_dir" != "$plugin" ] || return 0
+  for proxy in "$proxy_dir"/libproxy.so "$proxy_dir"/libproxy.so.*; do
+    [ -f "$proxy" ] && BUNDLE[${proxy##*/}]=$proxy
+  done
 }
 
 for f in "${SCAN[@]}"; do scan "$f"; done
