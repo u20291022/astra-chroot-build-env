@@ -264,23 +264,43 @@ add_dir() {
 }
 
 scan() {
-  local f=$1 line name path interp
+  local f=$1 line name path interp out proxy_path="" plugin
   interp=$(patchelf --print-interpreter "$f" 2>/dev/null || true)
   [ -n "$interp" ] && add_dir "$(dirname "$(readlink -f "$interp")")"
+  out=$(ldd "$f" 2>/dev/null || true)
+  while IFS= read -r line; do
+    line=${line#"${line%%[![:space:]]*}"}
+    name=${line%% *}
+    case "$name" in
+      libproxy.so|libproxy.so.*)
+        case "$line" in
+          *"=> /"*) proxy_path=${line#*=> }; proxy_path=${proxy_path% (*} ;;
+        esac ;;
+    esac
+  done <<< "$out"
   while IFS= read -r line; do
     line=${line#"${line%%[![:space:]]*}"}
     name=${line%% *}
     case "$line" in
       *"=> not found"*)
-        # библиотека лежит внутри самой программы (её найдёт RPATH исполняемого файла)
-        if [ -z "${TREE_NAMES[$name]:-}" ]; then MISSING+=("${f#"$WORK"/}: $name"); fi ;;
+        # В libproxy 0.5.1+ backend находится на уровень ниже libproxy.so.
+        if [[ "$name" == libpxbackend-*.so ]] && [ -n "$proxy_path" ] \
+           && [ -f "${proxy_path%/*}/libproxy/$name" ]; then
+          plugin="${proxy_path%/*}/libproxy/$name"
+          if is_system "$plugin"; then add_dir "$(dirname "$plugin")"
+          else BUNDLE[$name]=$plugin
+          fi
+        # Библиотека внутри программы уже доступна через её RPATH.
+        elif [ -z "${TREE_NAMES[$name]:-}" ]; then
+          MISSING+=("${f#"$WORK"/}: $name")
+        fi ;;
       *"=> /"*)
         path=${line#*=> }; path=${path% (*}
         if is_system "$path"; then add_dir "$(dirname "$path")"
         elif ! is_internal "$path"; then BUNDLE[$name]=$path
         fi ;;
     esac
-  done < <(ldd "$f" 2>/dev/null || true)
+  done <<< "$out"
 }
 
 for f in "${SCAN[@]}"; do scan "$f"; done
