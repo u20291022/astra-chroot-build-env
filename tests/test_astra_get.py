@@ -7,6 +7,7 @@ import importlib.util
 import os
 import shutil
 import shlex
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -102,6 +103,51 @@ class PresetTest(unittest.TestCase):
         pkgs = [pk for _, pk in ag.TOOLCHAIN["chromium"]]
         for pk in ("python3", "git", "curl", "ninja-build", "clang", "nodejs", "gperf", "golang-go"):
             self.assertIn(pk, pkgs)
+
+
+class ElfTest(unittest.TestCase):
+    def test_static_pie_is_executable(self):
+        with tempfile.TemporaryDirectory() as tree:
+            path = os.path.join(tree, "bat")
+            ident = bytearray(64)
+            ident[:16] = b"\x7fELF\x02\x01\x01\x00" + bytes(8)
+            ident[16:18] = struct.pack("<H", 3)  # ET_DYN
+            ident[32:40] = struct.pack("<Q", 64)  # phoff
+            ident[52:54] = struct.pack("<H", 64)
+            ident[54:56] = struct.pack("<H", 56)
+            ident[56:58] = struct.pack("<H", 1)
+            phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, 64, 64, 0x1000)
+            with open(path, "wb") as f:
+                f.write(ident)
+                f.write(phdr)
+            os.chmod(path, 0o755)
+
+            self.assertEqual(ag.elf_info(path), ([], True))
+            self.assertIn("bat", ag.scan_tree(tree)["exes"])
+
+    def test_static_pie_with_dynamic_section_is_executable(self):
+        with tempfile.TemporaryDirectory() as tree:
+            path = os.path.join(tree, "bat")
+            ident = bytearray(64)
+            ident[:16] = b"\x7fELF\x02\x01\x01\x00" + bytes(8)
+            ident[16:18] = struct.pack("<H", 3)
+            ident[32:40] = struct.pack("<Q", 64)
+            ident[52:54] = struct.pack("<H", 64)
+            ident[54:56] = struct.pack("<H", 56)
+            ident[56:58] = struct.pack("<H", 2)
+            load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, 256, 256, 0x1000)
+            dynamic = struct.pack("<IIQQQQQQ", 2, 6, 176, 176, 176, 32, 32, 8)
+            entries = struct.pack("<qQ", 5, 0x100) + struct.pack("<qQ", 0, 0)
+            with open(path, "wb") as f:
+                f.write(ident)
+                f.write(load)
+                f.write(dynamic)
+                f.write(bytes(176 - 64 - 56 - 56))
+                f.write(entries)
+            os.chmod(path, 0o755)
+
+            self.assertEqual(ag.elf_info(path), ([], True))
+            self.assertIn("bat", ag.scan_tree(tree)["exes"])
 
 
 class ScanTest(unittest.TestCase):

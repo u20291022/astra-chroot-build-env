@@ -439,7 +439,8 @@ def elf_info(path):
             if len(ident) < 64 or ident[:4] != b"\x7fELF" or ident[4] != 2 or ident[5] != 1:
                 return None
             e_type, = struct.unpack_from("<H", ident, 0x10)
-            static_exe = e_type == 2  # ET_EXEC: статическая программа без загрузчика (greenclip и т.п.)
+            # ET_EXEC и static PIE (ET_DYN без PT_INTERP/PT_DYNAMIC) не зависят от glibc.
+            static_exe = e_type == 2
             phoff, = struct.unpack_from("<Q", ident, 0x20)
             phentsize, phnum = struct.unpack_from("<HH", ident, 0x36)
             f.seek(phoff)
@@ -454,7 +455,8 @@ def elf_info(path):
                 elif p_type == 3:
                     interp = True
             if not dyn:
-                return [], interp or static_exe
+                static_pie = e_type == 3 and not interp
+                return [], interp or static_exe or static_pie
             f.seek(dyn[0])
             d = f.read(dyn[1])
             needed, strtab = [], None
@@ -466,19 +468,20 @@ def elf_info(path):
                     needed.append(val)
                 elif tag == 5:
                     strtab = val
+            static_pie = e_type == 3 and not interp and not needed
             if strtab is None:
-                return [], interp
+                return [], interp or static_pie
             base = None
             for va, off, sz in loads:
                 if va <= strtab < va + sz:
                     base = strtab - va + off
             if base is None:
-                return [], interp
+                return [], interp or static_pie
             names = []
             for o in needed:
                 f.seek(base + o)
                 names.append(f.read(256).split(b"\0", 1)[0].decode("ascii", "replace"))
-            return names, interp
+            return names, interp or static_pie
     except (OSError, struct.error):
         return None
 
