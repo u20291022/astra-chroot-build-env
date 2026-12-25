@@ -490,10 +490,11 @@ def is_chromium(files):
 
 
 def dlopens_gpu(path):
-    """Программы на wgpu/blade (Zed) грузят Vulkan через dlopen — ищем имя библиотеки в файле."""
+    """Программы могут загружать графические библиотеки через dlopen — ищем имена в файле."""
     try:
         with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
-            return m.find(b"libvulkan.so.1") >= 0 or m.find(b"libEGL.so.1") >= 0
+            return any(m.find(name) >= 0 for name in
+                       (b"libvulkan.so.1", b"libEGL.so.1", b"libGLESv2.so.2"))
     except (OSError, ValueError):
         return False
 
@@ -1121,8 +1122,10 @@ def finish_tree_install(job, tree, source, version, asset_regex, prev_meta, extr
     scan = scan_tree(tree)
     if not scan["exes"]:
         raise Fail("в программе нет ни одного исполняемого ELF-файла")
-    if "gpu" in scan["feats"] and not os.path.isdir(job.chroot + "/usr/share/vulkan/icd.d"):
-        depends = list(depends) + [["mesa-vulkan-drivers"], ["libvulkan1"], ["libegl1"], ["libgl1-mesa-dri"]]
+    if "gpu" in scan["feats"]:
+        depends = list(depends) + [["libgles2"]]
+        if not os.path.isdir(job.chroot + "/usr/share/vulkan/icd.d"):
+            depends += [["mesa-vulkan-drivers"], ["libvulkan1"], ["libegl1"], ["libgl1-mesa-dri"]]
     resolve_missing(job, tree, scan, depends)
     plinks = links_override or preset_links(job.name, tree)
     if prev_meta and prev_meta.get("OPTS"):
