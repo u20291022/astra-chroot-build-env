@@ -105,6 +105,15 @@ class PresetTest(unittest.TestCase):
             self.assertIn(pk, pkgs)
 
 
+class InstallerScriptTest(unittest.TestCase):
+    def test_go_shared_objects_keep_chroot_rpath(self):
+        with open(os.path.join(ROOT, "bin", "install-binary-from-build-env"),
+                  encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('if is_go "$dest" && [ "$k" = exe ]; then', text)
+        self.assertNotIn('if is_go "$dest"; then', text)
+
+
 class ElfTest(unittest.TestCase):
     def test_static_pie_is_executable(self):
         with tempfile.TemporaryDirectory() as tree:

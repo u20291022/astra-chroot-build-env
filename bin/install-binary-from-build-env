@@ -334,10 +334,10 @@ patch_file() {  # FILE KIND
   local dest=$1 k=$2 old entry rpath="" interp
   local -a parts=()
   if [ "$STRIP" = 1 ]; then strip --strip-debug "$dest" 2>/dev/null || true; fi
-  # Программы на Go: patchelf --set-rpath их ломает (Segmentation fault). Если загрузчик
-  # уже указывает в chroot (так собирает astra-get), ничего не трогаем; иначе меняем только
-  # загрузчик.
-  if is_go "$dest"; then
+  # Исполняемые Go-программы: patchelf --set-rpath ломает их (Segmentation fault).
+  # Shared-object на Go (например hiddify-core.so) должен получить RPATH в chroot,
+  # иначе его явная зависимость ld-linux-x86-64.so.2 смешивает libc хоста и chroot.
+  if is_go "$dest" && [ "$k" = exe ]; then
     interp=$(patchelf --print-interpreter "$dest" 2>/dev/null || true)
     case "$interp" in "$CHROOT"/*|"") return 0 ;; esac
     patchelf --set-interpreter "$CHROOT$(readlink -f "$interp")" "$dest"
