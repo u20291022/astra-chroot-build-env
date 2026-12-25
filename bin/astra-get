@@ -923,6 +923,56 @@ class Job:
             shutil.rmtree(self.work, ignore_errors=True)
 
 
+def elf_interpreter(path):
+    """Вернуть PT_INTERP x86_64 ELF-файла или None."""
+    try:
+        with open(path, "rb") as f:
+            ident = f.read(64)
+            if len(ident) < 64 or ident[:6] != b"\x7fELF\x02\x01":
+                return None
+            phoff, = struct.unpack_from("<Q", ident, 0x20)
+            phentsize, phnum = struct.unpack_from("<HH", ident, 0x36)
+            f.seek(phoff)
+            ph = f.read(phentsize * phnum)
+            for i in range(phnum):
+                p_type, _, p_offset, _, _, p_filesz = struct.unpack_from(
+                    "<IIQQQQ", ph, i * phentsize)
+                if p_type == 3:
+                    f.seek(p_offset)
+                    return f.read(p_filesz).split(b"\0", 1)[0].decode("utf-8")
+    except (OSError, struct.error, UnicodeDecodeError):
+        return None
+    return None
+
+
+def wrap_hiddify_cli(tree, chroot):
+    """Запускать HiddifyCli через chroot loader с правильной libc даже из sudo."""
+    cli = os.path.join(tree, "HiddifyCli")
+    interp = elf_interpreter(cli)
+    if not interp or not interp.startswith("/"):
+        return False
+    real = os.path.join(tree, ".HiddifyCli.abe-real")
+    if os.path.lexists(real):
+        raise Fail("неожиданный файл рядом с HiddifyCli: %s" % real)
+    loader = os.path.realpath(os.path.join(chroot, interp.lstrip("/")))
+    root = os.path.realpath(chroot).rstrip("/") + "/"
+    if not loader.startswith(root) or not os.path.isfile(loader):
+        raise Fail("не найден загрузчик HiddifyCli в chroot: %s" % loader)
+    os.rename(cli, real)
+    libdirs = [os.path.join(chroot, d) for d in (
+        "usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib64", "lib64",
+        "usr/lib", "lib")]
+    libdirs.append(os.path.join(tree, "lib"))
+    with open(cli, "w") as f:
+        f.write("#!/bin/sh\n"
+                'APPDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+                "exec %s --library-path %s "
+                '"$APPDIR/.HiddifyCli.abe-real" "$@"\n' %
+                (shlex.quote(loader), shlex.quote(":".join(libdirs))))
+    os.chmod(cli, 0o755)
+    return True
+
+
 def resolve_missing(job, tree, scan, depends=()):
     """Ставит в chroot пакеты для недостающих библиотек (и зависимости .deb). -> оставшиеся."""
     miss = missing_libs(scan, job.chroot)
@@ -1156,6 +1206,8 @@ def finish_tree_install(job, tree, source, version, asset_regex, prev_meta, extr
     wk_opts, wk_link = webkit_patch(job, scan)
     say("Установка %s %s" % (job.name, version))
     meta = {"SOURCE": source, "ASSET": asset_regex, "VERSION": version}
+    if "hiddify" in job.name.lower() and wrap_hiddify_cli(tree, job.chroot):
+        info("HiddifyCli: запускается через loader chroot, включая запуск VPN-сервиса через sudo")
     install_tree(job, tree, strip_lib_opts(opts), extra, links, meta, temp_opts=wk_opts)
     if wk_link:
         os.makedirs(os.path.dirname(wk_link[0]), exist_ok=True)

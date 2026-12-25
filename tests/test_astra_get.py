@@ -120,6 +120,31 @@ class InstallerScriptTest(unittest.TestCase):
         self.assertIn('if is_go "$dest" && [ "$k" = exe ]; then', text)
         self.assertNotIn('if is_go "$dest"; then', text)
 
+    def test_hiddify_cli_wrapper_uses_chroot_loader(self):
+        with tempfile.TemporaryDirectory() as root:
+            tree = os.path.join(root, "app")
+            chroot = os.path.join(root, "chroot")
+            os.makedirs(tree)
+            shutil.copy("/bin/true", os.path.join(tree, "HiddifyCli"))
+            interp = ag.elf_interpreter(os.path.join(tree, "HiddifyCli"))
+            loader = os.path.join(chroot, interp.lstrip("/"))
+            os.makedirs(os.path.dirname(loader))
+            log = os.path.join(root, "loader-args")
+            write_file(root, os.path.relpath(loader, root),
+                       "#!/bin/sh\nprintf '%s\\n' \"$@\" > %s\n" % ("%s", shlex.quote(log)),
+                       mode=0o755)
+
+            self.assertTrue(ag.wrap_hiddify_cli(tree, chroot))
+            result = subprocess.run([os.path.join(tree, "HiddifyCli"), "--version"],
+                                    capture_output=True, text=True)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = open(log).read().splitlines()
+            self.assertEqual(args[0], "--library-path")
+            self.assertIn(os.path.join(chroot, "usr/lib/x86_64-linux-gnu"), args[1])
+            self.assertEqual(args[2], os.path.join(tree, ".HiddifyCli.abe-real"))
+            self.assertEqual(args[3], "--version")
+
 
 class ElfTest(unittest.TestCase):
     def test_static_pie_is_executable(self):
