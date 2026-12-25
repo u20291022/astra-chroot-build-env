@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -101,6 +102,42 @@ class PresetTest(unittest.TestCase):
         pkgs = [pk for _, pk in ag.TOOLCHAIN["chromium"]]
         for pk in ("python3", "git", "curl", "ninja-build", "clang", "nodejs", "gperf", "golang-go"):
             self.assertIn(pk, pkgs)
+
+
+class ScanTest(unittest.TestCase):
+    def make_gles_app(self, tree):
+        os.makedirs(os.path.join(tree, "share", "applications"))
+        executable = os.path.join(tree, "hiddify")
+        shutil.copy("/bin/true", executable)
+        with open(executable, "ab") as f:
+            f.write(b"\0libGLESv2.so.2\0")
+        os.chmod(executable, 0o755)
+        return executable
+
+    def test_detects_gles_loaded_with_dlopen(self):
+        with tempfile.TemporaryDirectory() as tree:
+            self.make_gles_app(tree)
+
+            scan = ag.scan_tree(tree)
+
+            self.assertIn("gpu", scan["feats"])
+
+    def test_installs_gles_runtime_for_gpu_apps(self):
+        with tempfile.TemporaryDirectory() as tree:
+            self.make_gles_app(tree)
+            job = SimpleNamespace(name="hiddify", work=tree, log=os.path.join(tree, "log"),
+                                  chroot=os.path.join(tree, "chroot"))
+            installed_groups = []
+            def capture_missing(job, tree, scan, depends=()):
+                installed_groups.extend(depends)
+                return []
+
+            with mock.patch.object(ag, "resolve_missing", side_effect=capture_missing), \
+                    mock.patch.object(ag, "install_tree") as install:
+                ag.finish_tree_install(job, tree, "url:test", "1", "", None, cleanup=False)
+
+            self.assertIn(["libgles2"], installed_groups)
+            self.assertIn("--gpu", install.call_args.args[2])
 
 
 class DebTest(unittest.TestCase):
