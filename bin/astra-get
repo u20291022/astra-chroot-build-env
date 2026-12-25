@@ -865,6 +865,10 @@ def detect_options(tree, scan, name, chroot):
     """Параметры install-binary-from-build-env и файлы из chroot по признакам программы."""
     opts, extra, notes = [], [], []
     f = scan["feats"]
+    if "hiddify" in name.lower():
+        opts += ["--env",
+                 "LD_LIBRARY_PATH=@CHROOT@/usr/lib/x86_64-linux-gnu:@CHROOT@/lib/x86_64-linux-gnu:@APP@/lib"]
+        notes.append("Hiddify: libc и core-библиотеки принудительно из chroot")
     if "gpu" in f:
         opts.append("--gpu")
         notes.append("графика: Mesa/Vulkan из chroot (--gpu)")

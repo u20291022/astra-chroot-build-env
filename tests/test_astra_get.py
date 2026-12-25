@@ -88,6 +88,13 @@ class DetectTest(unittest.TestCase):
 
 
 class PresetTest(unittest.TestCase):
+    def test_hiddify_forces_chroot_library_path(self):
+        opts, extra, notes = ag.detect_options("", {"feats": set()}, "hiddify-app", "")
+        self.assertIn("--env", opts)
+        ld = opts[opts.index("--env") + 1]
+        self.assertTrue(ld.startswith("LD_LIBRARY_PATH=@CHROOT@/usr/lib/x86_64-linux-gnu"))
+        self.assertIn("@APP@/lib", ld)
+
     def test_ungoogled_chromium_preset(self):
         name, src, rx = ag.preset_for("ungoogled-chromium")
         self.assertEqual(name, "ungoogled-chromium")
